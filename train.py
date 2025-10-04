@@ -1,0 +1,171 @@
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+from torch.autograd import Variable
+from data_loader.GetDataset_ISIC2018 import ISIC2018_dataset
+from data_loader.GetDataset_Kvasir import myDataSet
+from data_loader.GetDataset_Polyp import myDataSetPolyp
+from data_loader.GetDataset_CHASE import MyDataset_CHASE
+from model.DconnNet import DconnNet
+import glob
+import argparse
+from torchvision import datasets, transforms
+from solver import Solver
+import torch.nn.functional as F
+import torch.nn as nn
+# from GetDataset import MyDataset
+import cv2
+from skimage.io import imread, imsave
+import os
+import random
+
+# torch.cuda.set_device(0) ## GPU id
+
+def parse_args():
+    parser = argparse.ArgumentParser(description='DconnNet Training With Pytorch')
+
+    # dataset info
+    parser.add_argument('--dataset', type=str, default='kvasir',  
+                        help='isic, chase, polyp, kvasir')
+
+    parser.add_argument('--data_root', type=str, default=r'/root/DconnNet/main/Kvasir-SEG',  
+                        help='dataset directory')
+    parser.add_argument('--resize', type=int, default=[256, 256], nargs='+',
+                        help='image size: [height, width]')
+
+    # network option & hyper-parameters
+    parser.add_argument('--num-class', type=int, default=1, metavar='N',
+                        help='number of classes for your data')
+    parser.add_argument('--batch-size', type=int, default=20, metavar='N',
+                        help='input batch size for training (default: 8)')
+    parser.add_argument('--epochs', type=int, default=100, metavar='N',
+                        help='number of epochs to train (default: 50)')
+    parser.add_argument('--lr', type=float, default=1e-4, metavar='LR',
+                        help='learning rate (default: 1e-4)')
+    parser.add_argument('--lr-update', type=str, default='step',  
+                        help='the lr update strategy: poly, step, warm-up-epoch, CosineAnnealingWarmRestarts')
+    parser.add_argument('--lr-step', type=int, default=12,  
+                        help='define only when you select step lr optimization: what is the step size for reducing your lr')
+    parser.add_argument('--gamma', type=float, default=1,  
+                        help='define only when you select step lr optimization: what is the annealing rate for reducing your lr (lr = lr*gamma)')
+
+    parser.add_argument('--use_SDL', action='store_true', default=False,
+                        help='set as True if use SDL loss; only for Retouch dataset in this code. If you use it with other dataset please define your own path of label distribution in solver.py')
+    parser.add_argument('--folds', type=int, default=5,
+                        help='define folds number K for K-fold validation')
+
+    # checkpoint and log
+    parser.add_argument('--pretrained', type=str, default=None,
+                        help='put the path to resuming file if needed')
+    parser.add_argument('--weights', type=str, default='/home/ziyun/Desktop/project/BiconNet_codes/DconnNet/general/data_loader/retouch_weights/',
+                        help='path of SDL weights')
+    parser.add_argument('--save', default='save',
+                        help='Directory for saving checkpoint models')
+
+    parser.add_argument('--save-per-epochs', type=int, default=15,
+                        help='per epochs to save')
+
+                        
+    # evaluation only
+    parser.add_argument('--test_only', action='store_true', default=False,
+                        help='test only, please load the pretrained model')
+    args = parser.parse_args()
+
+    if not os.path.isdir(args.save):
+        os.makedirs(args.save)
+
+    return args
+
+
+def main(args):
+    
+    ## K-fold cross validation ##
+    for exp_id in range(args.folds):
+
+        if args.dataset == 'isic':
+            trainset = ISIC2018_dataset(dataset_folder=args.data_root, folder=exp_id+1, train_type='train', 
+                                           with_name=False)
+            validset = ISIC2018_dataset(dataset_folder=args.data_root, folder=exp_id+1, train_type='test',
+                                               with_name=False)
+
+        elif args.dataset == 'chase':
+            overall_id = ['01','02','03','04','05','06','07','08','09','10','11','12','13','14']
+            test_id = overall_id[3*exp_id:3*(exp_id+1)]
+            train_id = list(set(overall_id)-set(test_id))
+            # print(train_id)
+            trainset = MyDataset_CHASE(args,train_root = args.data_root,pat_ls=train_id,mode='train')
+            validset = MyDataset_CHASE(args,train_root = args.data_root,pat_ls=test_id,mode='test')
+
+        
+        elif args.dataset == 'kvasir':
+            train_ids = '/root/DconnNet/main/data_loader/kvasir_datalist/train.txt'
+            valid_ids = '/root/DconnNet/main/data_loader/kvasir_datalist/val.txt'
+            images_dir_path = '/root/DconnNet/main/Kvasir-SEG/images'
+            masks_dir_path = '/root/DconnNet/main/Kvasir-SEG/masks'
+            
+            with open(train_ids, 'r') as f:
+                ids_train = [l.strip()+'.jpg' for l in f]
+            with open(valid_ids, 'r') as f:
+                ids_val = [l.strip()+'.jpg' for l in f]
+            trainset = myDataSet(ids_train, images_dir_path, masks_dir_path, transforms='Train')
+            validset = myDataSet(ids_val, images_dir_path, masks_dir_path, transforms='Test')
+            print(f"My custom train-dataset has {len(trainset)} elements")
+            print(f"My custom valid-dataset has {len(validset)} elements")
+            # Create dataloaders from datasets with the native pytorch functions
+
+        elif args.dataset == 'polyp':
+            train_ids = '/root/DconnNet/main/data_loader/polyp_datalist/train.txt'
+            valid_ids = '/root/DconnNet/main/data_loader/polyp_datalist/test.txt'
+            train_images_dir_path = '/root/DconnNet/main/datasets/PolypGen2021/train/images'
+            train_masks_dir_path = '/root/DconnNet/main/datasets/PolypGen2021/train/masks'
+            test_images_dir_path = '/root/DconnNet/main/datasets/PolypGen2021/test/images'
+            test_masks_dir_path = '/root/DconnNet/main/datasets/PolypGen2021/test/masks'
+            with open(train_ids, 'r') as f:
+                ids_train = [l.strip() for l in f]
+            with open(valid_ids, 'r') as f:
+                ids_val = [l.strip() for l in f]
+            trainset = myDataSetPolyp(ids_train, train_images_dir_path, train_masks_dir_path, transforms='Train')
+            validset = myDataSetPolyp(ids_val, test_images_dir_path, test_masks_dir_path, transforms='Test')
+            print(f"My custom train-dataset has {len(trainset)} elements")
+            print(f"My custom valid-dataset has {len(validset)} elements")
+            # Create dataloaders from datasets with the native pytorch functions
+
+        else:
+            ####  define how you get the data on your own dataset ######
+            pass
+
+                
+        
+    
+        train_loader = torch.utils.data.DataLoader(dataset=trainset, batch_size=args.batch_size, shuffle=True, pin_memory=True, num_workers=6)
+        val_loader = torch.utils.data.DataLoader(dataset=validset, batch_size=1, shuffle=False, pin_memory=True, num_workers=6)
+        
+        print("Train batch number: %i" % len(train_loader))
+        print("Test batch number: %i" % len(val_loader))
+
+        #### Above: define how you get the data on your own dataset ######
+
+        ##采用random seed看有什么用
+        random_seed = 42
+        random.seed(random_seed)
+        np.random.seed(random_seed)
+        torch.manual_seed(random_seed)
+        torch.cuda.manual_seed(random_seed)
+        torch.backends.cudnn.deterministic = True
+        
+        model = DconnNet(num_class=args.num_class).cuda()
+
+        if args.pretrained:
+            model.load_state_dict(torch.load(args.pretrained,map_location = torch.device('cpu')))
+            model = model.cuda()
+
+        solver = Solver(args)
+
+        solver.train(model, train_loader, val_loader,exp_id+1, num_epochs=args.epochs)
+
+if __name__ == '__main__':
+    args = parse_args()
+    main(args)
+    
+
+    
